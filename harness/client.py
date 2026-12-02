@@ -24,8 +24,9 @@ def new_session(limit: int = 256, timeout: float = 3600) -> aiohttp.ClientSessio
 
 async def complete(session: aiohttp.ClientSession, url: str, prompt: list, n_predict: int,
                    cache_prompt: bool = True, return_tokens: bool = False, id_slot: int = -1,
-                   timeout: Optional[float] = None) -> dict:
-    """One streamed completion. Returns client timings, server timings and the error if any; never raises."""
+                   timeout: Optional[float] = None, on_first=None) -> dict:
+    """One streamed completion. Returns client timings, server timings and the error if any; never raises.
+    on_first: optional callback, called once when the first generated token arrives (the prompt is in the cache)."""
     body = {
         "prompt": prompt,
         "n_predict": n_predict,
@@ -58,6 +59,8 @@ async def complete(session: aiohttp.ClientSession, url: str, prompt: list, n_pre
                         break
                     if msg.get("content") or msg.get("tokens"):
                         t = time.monotonic()
+                        if rec["t_first"] is None and on_first is not None:
+                            on_first()
                         rec["t_first"] = rec["t_first"] or t
                         rec["t_last"] = t
                         n_streamed += 1

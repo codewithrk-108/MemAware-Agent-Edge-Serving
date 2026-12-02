@@ -60,8 +60,8 @@ or a task's whole history when it returns to its own untouched slot), as FIFO N4
   - The scheduler picks the slot (id_slot) itself, never a slot held by a running request or a waiting continuation:
     the idle slot whose leftover shares the longest common prefix with the new prompt (a returning step finds its own
     slot), ties to leftovers of finished tasks, then the least recently used; with no shared prefix, an empty slot first, then the least recently used.
-  - Physical guard: before a start, if running reservations + continuations + leftovers (except the chosen slot's)
-    exceed pool - margin, leftovers are erased least recently used first until it fits. So llama.cpp never runs out of
+  - Physical guard: before a start, if running reservations + continuations + leftovers (except the chosen slot's;
+    since the 2026-12-01 guard fix plus its not-yet-overwritten stale cells) exceed pool - margin, leftovers are erased least recently used first until it fits. So llama.cpp never runs out of
     KV and never purges an idle slot itself (its purge could hit a waiting continuation, which it sees as idle).
   - Deadlock breaker: the discarded continuation's cache becomes a leftover (not erased), so its re-admission can reuse
     it. Error: slot erased.
@@ -89,6 +89,33 @@ Experiment 13, the "beat FIFO N4" algorithm (`--slots 4 --max-running 4 --slot-r
   3. Order: earliest deadline = task arrival + K * min(predicted step tokens, cap). A returning step keeps its task's
      arrival time (started tasks first); a misprediction moves a step by at most K * cap. K = 0: task-level FIFO.
   4. Slots: own leftover > finished task's leftover with the shared prefix > empty > LRU live leftover (E11b).
+
+Experiment 14, predictor ablation (`--order fcfs`, otherwise the E11b flags; user, 2026-11-28): E11b with new
+steps ordered by the time they became ready (earliest first) instead of by the online model's predicted length.
+Everything else is unchanged: memory-aware admission with backfill (a later step may start if an earlier one does
+not fit), continuations first, slot reuse with own-first order, LRU guard, -np 32. No online model is built.
+
+Experiment 15, starvation fix (`--order hrrn`, otherwise the E11b flags; user, 2026-12-01): new steps ordered by the
+highest response ratio R = (wait + p) / p, wait = time since the step became ready, p = max(predicted tokens, 32) *
+0.026 s (measured TPOT). R is the slowdown the step would have if it started now; short steps still go first, but a
+long step's R grows without bound, so it cannot starve (no threshold, unlike E8). Same online model as E7b/E11b.
+
+Experiment 16, swap instead of discard (`--swap-min 2048`, otherwise the E11b flags; user, 2026-12-01): a history is
+kept in its slot (stay) until the guard needs the room; then, if it belongs to a live task waiting for a tool or in
+the queue and has >= 2,048 cells, it is saved to host RAM (llama.cpp slot save into the RAM-backed --slot-save-path)
+before the erase (swap); shorter ones are erased (discard, recompute on return). Threshold from Study B: under load
+swap costs ~0.30 ms/token + 0.58 s, recompute ~0.59 ms/token, crossing near 2,000 tokens. When the task returns
+without its own leftover, the file is restored into its chosen slot before the request. Host budget 5 GB (oldest
+dropped beyond it); files of finished tasks are deleted.
+
+Guard fix (user, 2026-12-01, after E11b at Poisson 10 s lost 3 tasks): the guard skipped the chosen slot's leftover,
+assuming the new prompt overwrites it at once. llama.cpp frees those old cells (beyond the shared prefix) only when
+that slot's prompt is processed; two prompts sent together let the other prompt fill the space first (31,824 cells
+reserved, 33,488 really used of 32,768 -> "Context size has been exceeded" for all 3 slots in the batch). Now those
+cells count as stale until the request's first generated token arrives (v2, 22:15 UTC; v1 held them until the
+request returned: 500/500 at Poisson 5 s but 3.70 vs 3.85-3.90 tasks/min); the guard erases idle leftovers, then if needed the new request's own
+stale cells (losing its prefix reuse), else waits for other requests' stale cells to clear. Events stale_erase and
+stale_wait. All runs from 2026-12-01 18:10 UTC on use the fix.
 """
 
 import argparse
@@ -140,6 +167,10 @@ class Config:
                                        # task arrival + k * min(predicted step tokens, cap); None = E7b order
     max_running: Optional[int] = None  # experiment 12: at most this many requests running at once (None = no cap);
                                        # continuations count, admission is otherwise unchanged (memory-aware)
+    hrrn_tpot: float = 0.026           # experiment 15: seconds per predicted output token in the response ratio
+    swap_min: Optional[int] = None     # experiment 16: when the guard evicts a live task's history of >= this many
+                                       # cells, save it to host RAM first and restore it when the task returns
+    swap_budget_gb: float = 5.0        # experiment 16: host RAM for swapped histories (oldest dropped beyond it)
     guard_order: str = "lru"           # experiment 11 memory guard: "lru" (E11/E11b) or "finished_first" (E11c:
                                        # erase finished tasks' leftovers first, LRU among them, then LRU live ones)
 
@@ -166,6 +197,7 @@ class Job:
     path: Optional[str] = None         # experiment 10: which admission path took it ("P" or "F")
     cP: int = 0                        # experiment 10: cells charged to partition P
     cF: int = 0                        # experiment 10: cells charged to partition F
+    restore: Optional[dict] = None     # experiment 16: swapped history to restore before the next request
 
 
 class Run:
@@ -190,11 +222,18 @@ class Run:
         self.leftover = {}                 # experiment 11: idle slot -> {"tokens": [...], "t": last use, "task": index}
         self.slot_choice = {}              # experiment 11: job -> (kind, predicted reused tokens) for its next start
         self.leftover_erases = 0
+        self.stale = {}                    # guard fix: slot -> old cells a sent request has not yet overwritten
+        self.stale_erases = 0
+        self.stale_waits = 0
         self.lookup = json.loads(Path(__file__).with_name(cfg.lookup).read_text()) if cfg.order == "lookup" else {}
         self.online = None
-        if cfg.order in ("online_median", "online_gbm"):
+        if cfg.order in ("online_median", "online_gbm", "hrrn"):
             from experiments.mem_admission.online_estimator import OnlineEstimator
-            self.online = OnlineEstimator(cfg.order)
+            self.online = OnlineEstimator("online_gbm" if cfg.order == "hrrn" else cfg.order)
+        self.slot_dir = None               # experiment 16: llama.cpp --slot-save-path (set by execute)
+        self.swapped = {}                  # experiment 16: task index -> {"file", "cells", "bytes", "t"}
+        self.swap_bytes, self.swap_seq = 0, 0
+        self.swap_rows = []                # experiment 16: one row per swap out / in / drop / failure
         self.model_log = []
 
     # ---------- experiment 7: online length estimation ----------
@@ -247,6 +286,9 @@ class Run:
 
     def leftover_cells(self, skip=None) -> int:
         return sum(len(v["tokens"]) for k, v in self.leftover.items() if k != skip)
+
+    def stale_cells(self) -> int:
+        return sum(self.stale.values())
 
     def choose_slot(self, j: Job):
         """Pick an idle slot for a new request: longest shared prefix with a leftover, else empty, else LRU."""
@@ -302,10 +344,15 @@ class Run:
         self.slot_choice[j] = (kind, l)
         return s
 
-    async def make_room(self, session, j: Job):
-        """Physical guard: erase LRU leftovers (never j's slot, never a continuation) until everything fits."""
+    async def make_room(self, session, j: Job) -> bool:
+        """Physical guard: erase LRU leftovers (never j's slot, never a continuation) until everything fits.
+        Guard fix (2026-12-01): llama.cpp frees a reused slot's old cells (beyond the shared prefix) only when that
+        slot's prompt is processed, so they are counted as stale until its first generated token arrives (v2; v1
+        held them until the request returned, which over-counted and cost ~4% throughput). If idle leftovers are not
+        enough, j's own stale cells are erased (its prefix reuse is lost); if other requests' stale cells are still in
+        the way, return False and the caller waits for them to clear."""
         lim = self.cfg.ctx - self.cfg.margin
-        while self.reserved() + self.leftover_cells(skip=j.slot) > lim:
+        while self.reserved() + self.leftover_cells(skip=j.slot) + self.stale_cells() > lim:
             cand = [k for k in self.leftover if k != j.slot]
             if not cand:
                 break
@@ -314,16 +361,95 @@ class Run:
             else:
                 s = min(cand, key=lambda k: self.leftover[k]["t"])
             fin = self.jobs[self.leftover[s]["task"]].terminal
-            cells = len(self.leftover.pop(s)["tokens"])
+            v = self.leftover.pop(s)
+            cells = len(v["tokens"])
+            owner = self.jobs[v["task"]]
+            if (self.cfg.swap_min is not None and not owner.terminal and owner.slot is None
+                    and owner.restore is None and cells >= self.cfg.swap_min):
+                await self.swap_out(session, s, v)
             await self.erase(session, s)
             self.leftover_erases += 1
             self.events.append({"t": self.now(), "event": "leftover_erase" if not fin else "leftover_erase_finished",
                                 "task_id": None, "step": None, "cells": cells})
+        if self.reserved() + self.stale_cells() <= lim:
+            return True
+        if self.stale.get(j.slot, 0) > 0:
+            cells = self.stale.pop(j.slot)
+            await self.erase(session, j.slot)
+            self.stale_erases += 1
+            self.events.append({"t": self.now(), "event": "stale_erase", "task_id": self.tasks[j.index].task_id,
+                                "step": j.step, "cells": cells})
+            if self.reserved() + self.stale_cells() <= lim:
+                return True
+        return False
 
     def to_leftover(self, j: Job, tokens):
         self.leftover[j.slot] = {"tokens": list(tokens), "t": self.loop.time(), "task": j.index}
         self.free_slots.append(j.slot)
         j.slot = None
+
+    # ---------- experiment 16: swap evicted histories to host RAM ----------
+    async def slot_action(self, session, slot: int, action: str, body: dict) -> dict:
+        async with session.post(f"{self.url}/slots/{slot}?action={action}", json=body) as r:
+            out = await r.json(content_type=None)
+            if r.status != 200:
+                raise RuntimeError(f"{action} slot {slot}: {r.status} {str(out)[:200]}")
+            return out
+
+    def drop_swap(self, ti: int, why: str):
+        e = self.swapped.pop(ti, None)
+        if e is None:
+            return
+        (self.slot_dir / e["file"]).unlink(missing_ok=True)
+        self.swap_bytes -= e["bytes"]
+        if why != "restored":
+            self.swap_rows.append({"t": self.now(), "event": "swap_drop", "why": why, "task": ti, "cells": e["cells"]})
+
+    async def swap_out(self, session, slot: int, v: dict):
+        """Save a live task's evicted history (GPU -> host RAM) before the guard erases it."""
+        ti = v["task"]
+        fname = f"t{ti}_{self.swap_seq}.bin"
+        self.swap_seq += 1
+        t = self.loop.time()
+        try:
+            out = await self.slot_action(session, slot, "save", {"filename": fname})
+        except Exception as e:
+            self.swap_rows.append({"t": self.now(), "event": "swap_failed", "task": ti, "cells": len(v["tokens"]),
+                                   "error": f"{type(e).__name__}: {e}"[:200]})
+            return
+        size = (self.slot_dir / fname).stat().st_size
+        self.drop_swap(ti, "replaced")
+        budget = self.cfg.swap_budget_gb * 1024 ** 3
+        while self.swapped and self.swap_bytes + size > budget:
+            self.drop_swap(min(self.swapped, key=lambda k: self.swapped[k]["t"]), "budget")
+        if size > budget:
+            (self.slot_dir / fname).unlink(missing_ok=True)
+            return
+        self.swapped[ti] = {"file": fname, "cells": out.get("n_saved", len(v["tokens"])), "bytes": size, "t": t}
+        self.swap_bytes += size
+        self.swap_rows.append({"t": self.now(), "event": "swap_out", "task": ti, "cells": self.swapped[ti]["cells"],
+                               "bytes": size, "server_ms": out.get("timings", {}).get("save_ms"),
+                               "client_ms": (self.loop.time() - t) * 1e3, "host_gb": self.swap_bytes / 1024 ** 3})
+
+    async def swap_in(self, session, j: Job, meta: dict):
+        """Restore a returning task's swapped history into its chosen slot (host RAM -> GPU)."""
+        e, j.restore = j.restore, None
+        t = self.loop.time()
+        try:
+            await self.erase(session, j.slot)
+            out = await self.slot_action(session, j.slot, "restore", {"filename": e["file"]})
+            n = out.get("n_restored", 0)
+            ms = out.get("timings", {}).get("restore_ms")
+            self.swap_rows.append({"t": self.now(), "event": "swap_in", "task": j.index, "cells": n, "bytes": e["bytes"],
+                                   "server_ms": ms, "client_ms": (self.loop.time() - t) * 1e3})
+            meta.update(swap_in_cells=n, swap_in_ms=(self.loop.time() - t) * 1e3)
+        except Exception as ex:
+            self.swap_rows.append({"t": self.now(), "event": "restore_failed", "task": j.index, "cells": e["cells"],
+                                   "error": f"{type(ex).__name__}: {ex}"[:200]})
+            await self.erase(session, j.slot)
+        finally:
+            (self.slot_dir / e["file"]).unlink(missing_ok=True)
+            self.swap_bytes -= e["bytes"]
 
     # ---------- experiment 10: split pool ----------
     def pool(self, part: str) -> int:
@@ -474,6 +600,13 @@ class Run:
     def new_key(self, j: Job):
         if self.cfg.deadline_k is not None:
             return (self.deadline(j), j.ready_at)
+        if self.cfg.order == "fcfs":                     # experiment 14: E11b without the predictor (ablation)
+            return (j.ready_at,)
+        if self.cfg.order == "hrrn":                     # experiment 15: highest response ratio next
+            if self.online.ready and j.pred is not None:
+                p = max(j.pred, 32.0) * self.cfg.hrrn_tpot
+                return (0, -(self.loop.time() - j.ready_at + p) / p, j.ready_at)
+            return (1 if self.online.ready else 0, self.new_need(j), j.ready_at)
         if self.online is not None:                      # experiment 7: need order until the first model exists
             if self.online.ready and j.pred is not None:
                 return (0, j.pred, self.new_need(j), j.ready_at)
@@ -503,6 +636,7 @@ class Run:
         if j.terminal:
             return
         j.terminal = True
+        self.drop_swap(j.index, "task_done")
         rec = self.recs[j.index]
         rec.status, rec.error, rec.finish = status, error, self.loop.time()
         self.completed += 1
@@ -644,7 +778,15 @@ class Run:
         if self.cfg.slot_reuse:
             kind, l = ("cont", j.resident) if cont else self.slot_choice.pop(j, ("empty", 0))
             if not cont:
-                self.leftover.pop(j.slot, None)   # the chosen slot's leftover now belongs to this request
+                old = self.leftover.pop(j.slot, None)   # the chosen slot's leftover now belongs to this request
+                if old is not None and len(old["tokens"]) > l:   # guard fix: cells beyond the shared prefix linger
+                    self.stale[j.slot] = len(old["tokens"]) - l
+                if j.index in self.swapped:       # experiment 16: restore the swapped history first
+                    if kind == "own":
+                        self.drop_swap(j.index, "own_leftover")
+                    else:
+                        j.restore = self.swapped.pop(j.index)
+                        kind = "swap"
             meta.update(slot_kind=kind, lcp_pred=l, slot_used=j.slot)
         self.bg.append(asyncio.create_task(self.run_chunk(session, j, meta)))
 
@@ -654,13 +796,27 @@ class Run:
         n = self.chunk_len(j)
         left = cfg.deadline_s - (self.loop.time() - rec.arrival)
         if cfg.slot_reuse:
-            async with self.lock:
-                await self.make_room(session, j)
+            waited = False
+            while True:
+                async with self.lock:
+                    if await self.make_room(session, j):
+                        break
+                if not waited:
+                    waited = True
+                    self.stale_waits += 1
+                    self.events.append({"t": self.now(), "event": "stale_wait", "task_id": task.task_id,
+                                        "step": j.step, "cells": self.stale_cells()})
+                await asyncio.sleep(0.05)
+        if j.restore is not None:
+            await self.swap_in(session, j, meta)
         try:
             r = await asyncio.wait_for(complete(session, self.url, j.history, n, cache_prompt=True, return_tokens=True,
-                                                id_slot=j.slot, timeout=cfg.request_timeout_s), timeout=max(left, 0.001))
+                                                id_slot=j.slot, timeout=cfg.request_timeout_s,
+                                                on_first=lambda s=j.slot: self.stale.pop(s, None)),
+                                       timeout=max(left, 0.001))
         except asyncio.TimeoutError:
             r = {"error": "deadline during request", "tokens": []}
+        self.stale.pop(j.slot, None)              # guard fix: errors / no token; normally cleared at the first token
         tokens = r.pop("tokens", [])
         r.update(task_id=task.task_id, task_index=j.index, cls=task.cls, step=j.step, chunk=j.chunks, cap=cfg.cap,
                  n_chunk=n, t_rel=r.get("t_send", self.loop.time()) - self.t0, **meta)
@@ -759,6 +915,7 @@ def execute(cfg: Config, group: str = "mem_admission") -> dict:
 
                 async def go():
                     r = Run(cfg, srv.url, tasks, offsets)
+                    r.slot_dir = Path(slot_dir)
                     await r.run()
                     return r
                 run = asyncio.run(go())
@@ -807,6 +964,12 @@ def execute(cfg: Config, group: str = "mem_admission") -> dict:
         "guard_order": cfg.guard_order if cfg.slot_reuse else None,
         "max_running": cfg.max_running, "deadline_k": cfg.deadline_k,
         "leftover_erases": run.leftover_erases,
+        "stale_erases": run.stale_erases,
+        "stale_waits": run.stale_waits,
+        "hrrn_tpot": cfg.hrrn_tpot if cfg.order == "hrrn" else None,
+        "swap_min": cfg.swap_min, "swap_budget_gb": cfg.swap_budget_gb if cfg.swap_min is not None else None,
+        **{f"{k}s": sum(r["event"] == k for r in run.swap_rows)
+           for k in ("swap_out", "swap_in", "swap_drop", "swap_failed", "restore_failed")},
         "prompt_reused_pct": float(100 * reqs.cache_n.sum() / max(reqs.cache_n.sum() + reqs.prompt_n.sum(), 1)),
         "starve_blocked_s": float((res.t.diff().shift(-1).fillna(0) * res.blocked_by_starving).sum()) if len(res) else 0.0,
     })
@@ -818,6 +981,8 @@ def execute(cfg: Config, group: str = "mem_admission") -> dict:
         pd.DataFrame(run.model_log).to_csv(out / "online_model.csv", index=False)
     pd.DataFrame(run.events, columns=["t", "event", "partition", "task_id", "step", "cells"]).to_csv(out / "events.csv", index=False)
     pd.DataFrame(run.tl.rows).to_csv(out / "timeline.csv", index=False)
+    if cfg.swap_min is not None:
+        pd.DataFrame(run.swap_rows).to_csv(out / "swaps.csv", index=False)
     mem.to_csv(out / "memory.csv", index=False)
     pd.DataFrame([{**s, "t": s["t"] - t0} for s in gpu.samples],
                  columns=["t", "gpu_uuid", "used_mib", "total_mib"]).to_csv(out / "gpu_memory.csv", index=False)
@@ -844,8 +1009,11 @@ def main():
     p.add_argument("--reserve", choices=("cap", "min_true"), default="cap")
     p.add_argument("--group", default="mem_admission")
     p.add_argument("--starve-s", type=float, default=None, help="experiment 5 starvation threshold (s); off if unset")
-    p.add_argument("--order", choices=("need", "lookup", "online_median", "online_gbm"), default="need",
-                   help="new-request order (lookup = Exp 6; online_median / online_gbm = Exp 7a / 7b)")
+    p.add_argument("--order", choices=("need", "lookup", "online_median", "online_gbm", "fcfs", "hrrn"), default="need",
+                   help="new-request order (lookup = Exp 6; online_median / online_gbm = Exp 7a / 7b; fcfs = Exp 14, earliest ready first; hrrn = Exp 15, highest (wait + p) / p first, p from the online model)")
+    p.add_argument("--swap-min", type=int, default=None,
+                   help="experiment 16: swap evicted live histories of >= this many cells to host RAM (off if unset)")
+    p.add_argument("--swap-budget-gb", type=float, default=5.0, help="experiment 16: host RAM for swapped histories")
     p.add_argument("--lookup", default="length_lookup.json", help="lookup file in experiments/mem_admission/")
     p.add_argument("--alpha", type=float, default=None, help="experiment 10: share of the pool for partition P")
     p.add_argument("--fifo-conc", type=int, default=2, help="experiment 10: max F requests in flight")
@@ -868,7 +1036,8 @@ def main():
                    arrival_rate=a.rate, starve_s=a.starve_s, order=a.order, lookup=a.lookup,
                    alpha=a.alpha, fifo_conc=a.fifo_conc, split_breaker=a.split_breaker, slot_reuse=a.slot_reuse,
                    slot_order=a.slot_order, guard_order=a.guard_order,
-                   max_running=a.max_running, slots=a.slots, deadline_k=a.deadline_k), a.group)
+                   max_running=a.max_running, slots=a.slots, deadline_k=a.deadline_k,
+                   swap_min=a.swap_min, swap_budget_gb=a.swap_budget_gb), a.group)
 
 
 if __name__ == "__main__":

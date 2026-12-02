@@ -531,3 +531,71 @@ experiments/mem_admission/run_caps.sh        # ~65 min: caps 1,024, 2,048, 4,096
 - **Segments:** E11b wins every segment except 1-step tasks (SLO 100× 39.0% vs 51.5%).
 - **Where E11b is strongest:** nl2bash (99.6% vs 17.6%) and second-half arrivals (64.7% vs 13.9%).
 - Full discussion: lab log §34.1.
+
+## Experiment 14: predictor ablation, E11b with FCFS order (500 tasks, 2026-11-28)
+
+- **Flags:** E11b's flags with `--order fcfs`: new steps are ordered by ready time, earliest first, and no online model is built.
+- **Unchanged from E11b:** admission with backfill, continuations first, slot reuse with own-first order, LRU guard, -np 32.
+- **Script:** `run_e14_full500.sh`, one run.
+- **Then:** the SLO benchmark with FIFO N4 (3 runs), E11b (3 runs) and E14 (1 run) into `results/mem_admission/slo_bench_500_e14/`, plus `results/mem_admission/e14_full500_compare.md`.
+- **Purpose:** to show how much of E11b's per-task SLO win (63% vs 34% at 100×) comes from predicted-length ordering. Results: lab log §35.
+
+**E14 result (1 run, 2026-11-28).** Without the predictor, E14 matches FIFO N4 on per-task SLO:
+
+| SLO met | FIFO N4 (3 runs) | E11b (3 runs) | E14 (1 run) |
+|---|---:|---:|---:|
+| 20× | 6.5% | 35.3% | 6.6% |
+| 100× | 33.9% | 63.1% | 33.2% |
+
+- **Per task:** E14 beats FIFO N4 on 74 of 500 tasks; E11b does on 324.
+- **What remains without the predictor:** 500/500 completed and the tightest slowdown tail (p99 817×).
+- **Conclusion:** the online length ranking provides E11b's SLO gain. Memory-aware admission provides reliability.
+- **Outputs:** `results/mem_admission/slo_bench_500_e14/`, `results/mem_admission/e14_full500_compare.md`; lab log §35.1.
+
+## Experiments 15 and 16 (500 tasks, 2026-12-01): HRRN ordering and swap instead of discard
+
+- **E15** (`--order hrrn`, otherwise E11b): new steps ordered by the highest response ratio R = (wait + p) / p.
+  - p = max(predicted tokens, 32) × 0.026 s, from the online model.
+  - R is the slowdown the step would have if it started now, so long steps age relative to their own size and cannot starve. There is no threshold to tune, unlike E8.
+- **E16** (`--swap-min 2048 --swap-budget-gb 5`, otherwise E11b): stay, swap or discard is decided when the guard evicts.
+  - **Stay:** a leftover stays until the guard needs the room.
+  - **Swap:** a live task's history of ≥ 2,048 cells is saved to host RAM with llama.cpp slot save, then erased. It is restored into the chosen slot when the task returns.
+  - **Discard:** shorter or finished histories are erased.
+  - Events are logged to `swaps.csv`.
+- **Script:** `run_e15_e16_full500.sh`. E15, then E16, then the SLO benchmark with five systems into `results/mem_admission/slo_bench_500_e15_e16/`.
+- **Functional test** (25 tasks at 1 task/s, swap threshold 512): 20 swaps out and 20 in, 0 failures.
+  - Median 3,600 cells: save 1.35 s, restore 0.93 s.
+  - Restored requests recomputed only the new tool input.
+- Design reasoning and results: lab log §36.
+
+**E15 / E16 results (1 run each, 2026-12-01; lab log §36.5).**
+
+| Metric | E11b (3 runs) | E15 HRRN | E16 swap |
+|---|---:|---:|---:|
+| SLO 20× / 100× / 200× met | 35.3 / 63.1 / 76.9% | 8.4 / 48.0 / 78.0% | 32.6 / 57.4 / 73.8% |
+| latency p50 / p95 (s) | 1,571 / 5,864 | 2,032 / 5,252 | 1,989 / 6,428 |
+| tasks/min | 3.9 | 3.94 | 3.71 |
+| prompt computed | 2.50 M | 2.47 M | 1.33 M |
+
+- **E15:** fixes the tail (max wait 7,289 → 5,429 s, slowdown p95 531×) but over-ages under overload: the median new-step wait goes from 54 to 751 s, and the tight-SLO gain is lost.
+- **E16:**
+  - restores 288 histories (97% reuse) and cuts recompute in half;
+  - but 408 serialized saves (median 1.7 s), plus 288 restores, cost more than the recompute they avoid;
+  - 120 saves were dropped at the 5 GB budget before their task returned.
+
+## E11b on Poisson 10 s and burst (500 tasks, 2026-12-01)
+
+- **Runs:** E11b with unchanged flags at `--rate 0.1` (Poisson mean gap 10 s) and `--rate 0` (burst), one run each, using `run_workloads_500.sh`.
+- **Compared against:** the Phase 1 runs on the same workloads, FIFO N1 at Poisson 10 s and FIFO N4 at burst.
+- **Outputs:** `results/mem_admission/slo_bench_500_poisson10/`, `slo_bench_500_burst/`, `workloads_500_compare.md`.
+- Details: lab log §37.
+- **Poisson 10 s (unfixed):** 497/500 ok; p50 209 s vs 4,033 s for FIFO N1, 3.86 vs 2.70 tasks/min. The 3 failures were one KV-full event: the guard skipped the reused slot's old cells, which llama.cpp frees only when that slot's prompt is processed (lab log §37.1).
+
+## Guard fix and reruns on Poisson 5 s, Poisson 10 s, burst (500 tasks, 2026-12-01)
+
+- **Fix:** cells of a reused slot beyond the shared prefix count as stale until the request returns; the guard erases idle leftovers, then the new request's own stale slot, else waits (`stale_erase`, `stale_wait` events; `stale_erases`, `stale_waits` in the summary).
+- **Smoke:** `smoke_guardfix_burst40`, 40/40 ok, no KV-full, peak 31,433 cells.
+- **Runs:** `run_e11b_fix_workloads_500.sh` -> `full500_e11bfix_{poisson5,poisson10,burst}`, SLO benchmarks `slo_bench_500_fix_*`, table `e11b_fix_workloads_500_compare.md`. The unfixed burst run was stopped (`full500_e11b_burst_stopped_for_fix`).
+- **Fix v1 result:** Poisson 5 s 500/500, but 3.70 tasks/min vs 3.85-3.90 unfixed (385 stale erases); stale cells were held until the request returned. Aborted the rest (user).
+- **Fix v2:** stale cells cleared when the first generated token arrives (`on_first` callback in `harness/client.py`). Reruns at Poisson 5 s and 10 s with `run_e11b_fix2_500.sh` -> `full500_e11bfix2_*`.
+- Details: lab log §37.2–37.4.
