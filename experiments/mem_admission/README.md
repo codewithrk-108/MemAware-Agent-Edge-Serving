@@ -508,7 +508,9 @@ reserved after every dispatch), `dispatches.csv`, `events.csv` (deadlock discard
 `results/mem_admission_smoke_cap8192.log` (gitignored).
 
 ```bash
-export MODEL=/path/to/Qwen3-0.6B-Q8_0.gguf LLAMA_SERVER=/path/to/instrumented/llama-server
+export MODEL=/home/ec2-user/Qwen3-0.6B-Q8_0.gguf LLAMA_SERVER=/home/ec2-user/bin/llama-server-kv
+# Use only this build: --version must print "build 0, commit 1242be6" (the 2026-11-26 rebuild); see the lab log,
+# "Shared setup and assumptions" and "Build configuration".
 experiments/mem_admission/run_caps.sh        # ~65 min: caps 1,024, 2,048, 4,096, 8,192, then the comparison
 ```
 

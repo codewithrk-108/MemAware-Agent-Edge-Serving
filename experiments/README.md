@@ -40,6 +40,12 @@ one run per configuration, unless stated.
 
 ## Shared setup and assumptions
 
+> **Use this llama.cpp build for every run (decided 2026-12-03).**
+> - Binary: `/home/ec2-user/bin/llama-server-kv` → `/home/ec2-user/t4runtime/llama-b11780-kv-src/build/bin/llama-server`, i.e. `export LLAMA_SERVER=/home/ec2-user/bin/llama-server-kv`.
+> - Identity: `llama-server-kv --version` prints `version: 0.7.0-dev (build 0, commit 1242be6)`; `sha256sum .../build/bin/libggml-cuda.so.0.27.0` = `e6eacd737240a7d6504dc1c52e90b4e50841f4f222e2e564d05ea4113c19bfd2`. If either differs, stop and rebuild (recipe under "Build configuration").
+> - This is the 2026-11-26 rebuild of b11780 + `runtime/llama-b11780-kv-occupancy.patch`. Every new run, baseline and comparison uses it, and FIFO baselines are compared only against runs on it (`full500_fifo_n4_rebuilt_r{1,2,3}` at Poisson 5 s, `full500_fifo_n4_burst_rebuilt` at burst).
+> - The original compile ("build 1", used by Phase 1 and Phase 2 runs before 2026-11-26) no longer exists. Results from it are labelled "Phase 1" or "old build" and are historical references only; they are ~1-4% faster than this build on identical configs (§37.6), so never mix them into a comparison without saying so.
+
 - **Hardware and runtime:** one NVIDIA T4 (16 GB, PCIe Gen3 ×8 as reported by `nvidia-smi`) on an AWS EC2
   instance; llama.cpp b11780 with the Phase 1 read-only KV-occupancy patch (`runtime/`).
 - **Server settings (Phase 1):** Qwen3-0.6B Q8_0, f16 KV, unified pool (`-kvu`) of 32,768 cells, `--cache-ram 0`,
@@ -2488,6 +2494,8 @@ setsid nohup experiments/mem_admission/run_fifo_n4_burst_rebuilt.sh > results/me
 
 Conclusion: the Phase 1 burst baseline stands; on the same build E11b's lead is slightly larger (SLO 100x 42.8 vs 16.2%; throughput gap 3.8 vs 4.1 instead of 4.3). Same finding as at Poisson 5 s (§34), where the rebuilt FIFO N4 matched Phase 1 within ~1%; here the build costs ~4%. For the paper, use the same-build FIFO runs as the reference.
 
+Build check (2026-12-03): the two compiles have the same `llama-server` executable, `libggml-base.so` and `libggml-cpu.so` (identical sha256); only `libggml-cuda.so` differs (fresh CUDA compile after the 2026-11-26 deletion, `--version` build 0 vs 1). So the ~4% comes from the CUDA kernel library, not from source or flags (see "Build configuration").
+
 ## Results at a glance
 
 | | Baseline FIFO N4 | Exp 1 | Exp 2 | Exp 3 MLFQ | Exp 4 fixed cap 1,024 | Exp 4 fixed cap 2,048 | Exp 4 fixed cap 4,096 | Exp 4 fixed cap 8,192 | E5a (cap 2,048, guard 60 s) | E5b (cap 2,048, guard 120 s) | E6 (cap 2,048, lookup order) | Exp 4 oracle* |
@@ -2604,7 +2612,7 @@ are copied from those files; when in doubt, `meta.json` is authoritative.
 | item | value |
 |---|---|
 | GPU / host | NVIDIA T4 (16 GB), EC2, 15.4 GiB RAM, Amazon Linux 2023 (kernel 6.12) |
-| llama.cpp | b11780 with KV instrumentation. Phase 1: `/home/ec2-user/t4runtime/llama-b11780-kv-src/build/bin/llama-server`; Phase 2: same build copied to `/home/ec2-user/bin/llama-server-kv` |
+| llama.cpp | b11780 (commit `1242be66f65d5d8a3d996ba56d6de106ced98cf6`) + `runtime/llama-b11780-kv-occupancy.patch`. `/home/ec2-user/bin/llama-server-kv` is a symlink to `/home/ec2-user/t4runtime/llama-b11780-kv-src/build/bin/llama-server`. Two compiles exist: the original (`--version` build 1, all Phase 1 runs and Phase 2 runs before 2026-11-26) and the rebuild after the 2026-11-26 deletion incident (build 0, every run from E10c on). Details in "Build configuration" below |
 | model | `/home/ec2-user/Qwen3-0.6B-Q8_0.gguf` (Qwen3-0.6B Q8_0, 639,446,688 bytes) |
 | server flags (all scheduling runs) | `-c 32768 -np <slots> --port 8090 --metrics -ngl 999 -kvu --cache-ram 0 --load-mode none` (+ `--slot-save-path <tmp dir>` when the scheduler erases / saves slots). One unified 32,768-cell KV pool, no host prompt cache, no mmap |
 | decoding | greedy, `ignore_eos`, `n_predict` = the recorded step length (or the cap chunk), so every run generates the same tokens as the trace |
@@ -2724,6 +2732,113 @@ Notes for reproducers:
 - Output length is used by the harness only to stop generation where the recorded step ended (a real server stops
   at end-of-sequence); it is never an input to admission, ordering or reservation, except in the oracle runs.
 - Results are single runs; expect run-to-run variation of a few percent in latency from admission-order timing.
+
+### Build configuration (llama.cpp, checked 2026-12-03)
+
+**The build to use is the rebuild (`--version` build 0, `libggml-cuda.so` sha256 `e6eacd73…`), at `/home/ec2-user/bin/llama-server-kv`.** The original compile is listed below only to explain older results.
+
+| item | value |
+|---|---|
+| source | llama.cpp commit `1242be66f65d5d8a3d996ba56d6de106ced98cf6` (tag b11780), tree at `/home/ec2-user/t4runtime/llama-b11780-kv-src/` |
+| patch | `runtime/llama-b11780-kv-occupancy.patch` (sha256 `438871dbdb3d038afce835b9741ba99f3e1ea2e8235d67fb9429ef7d5d3efc6e`): KV-cell occupancy metrics (`used_cells`, `capacity_cells`) used by the samplers and the guard checks. Touches `include/llama.h`, `src/llama-context.cpp`, `tools/server/server-context.cpp`, `server-task.cpp`, `server-task.h`. Validation tools `runtime/validate_kv_cells.cpp`, `validate_kv_metrics.py` |
+| CMake | `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF` (CMakeCache also shows `GGML_NATIVE=ON`) |
+| build | `cmake --build build --target llama-server -j 4`; GNU 11.5.0, CUDA 12.8 (nvcc V12.8.93) at `/usr/local/cuda` |
+| binary hashes (sha256) | identical in both compiles: `llama-server` `286ddc0b5becb98eb1cb4503ebeeac78860c1a698dad2bad5ae9d2a2d414db7c`, `libggml-base.so` `3525b1041ee5abb6d98eb78ece1da7db345617120e3f6e796207d3233cb38b31`, `libggml-cpu.so` `6d7206ef6a10d0a08faba4520ebbffb72d77f4897a5c0c92230fa5befed698ac`. **`libggml-cuda.so` differs**: original `e6d2bd4f6f10b10f01cdbfb51d818bb92465e562dc46b172bcc061596b947243` (Phase 1 `provenance.txt`), rebuild `e6eacd737240a7d6504dc1c52e90b4e50841f4f222e2e564d05ea4113c19bfd2` |
+| effect of the rebuild | the CUDA kernel library is the only differing binary. FIFO N4 on the rebuild vs the original: within ~1% at Poisson 5 s (§34), ~4% slower on every task at burst (§37.6). All E11b/FIFO comparisons in §34-37 use the rebuild on both sides except where a table says "Phase 1, old build" |
+| hardware | Tesla T4 15,360 MiB, driver 595.112.07; EC2 4 vCPU, 15 GiB RAM, Amazon Linux 2023.12 (kernel 6.12); disk 25 GB (~93% full: keep run folders small, delete `/tmp/memadm-*` slot-save dirs if space runs out) |
+| model | `/home/ec2-user/Qwen3-0.6B-Q8_0.gguf`, sha256 `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`; 639,446,688 bytes |
+| trace | `data/traces/agenttrace_full_500_seed2.jsonl`, sha256 `9131e06eb8915b466e91a608d7f135634373d59dd9ccb84578385065ab30573b`; every task's first 1,048 prompt tokens are identical (shared harness preamble) |
+| Python | `/opt/pytorch/bin/python3` = Python 3.13.15, scikit-learn 1.9.1, pandas 3.1.0, numpy 2.3.5, scipy 1.18.1, aiohttp 3.14.5 (all Phase 2 scheduler runs and analyses); repo `.venv` = Python 3.12.14 (Phase 1 runner, Studies A-C) |
+| server command (Phase 2 scheduler) | `llama-server-kv -m $MODEL -c 32768 -np 32 --port 8090 --metrics -ngl 999 -kvu --cache-ram 0 --load-mode none --slot-save-path /tmp/memadm-XXXX` (`-np 4` for E12b/E13). The scheduler starts and stops the server itself |
+| server command (FIFO, `phase1.runner`) | `llama-server-kv -m $MODEL -c 32768 -np 4 --port 8090 --metrics -ngl 999 -kvu --cache-ram 0 --load-mode none` |
+
+To rebuild from scratch (the procedure used on 2026-11-26):
+```bash
+cd /home/ec2-user/t4runtime/llama-b11780-kv-src          # clone of llama.cpp
+git checkout 1242be66f65d5d8a3d996ba56d6de106ced98cf6
+git apply /home/ec2-user/rohan/MemAware-Agent-Edge-Serving/runtime/llama-b11780-kv-occupancy.patch
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build --target llama-server -j 4
+ln -sf $PWD/build/bin/llama-server /home/ec2-user/bin/llama-server-kv
+/home/ec2-user/bin/llama-server-kv --version              # expect commit 1242be6
+sha256sum build/bin/libggml-cuda.so*                     # record it: a fresh compile can differ (see above)
+```
+
+### Per-experiment configuration, Exp 8 onward (all 500-task runs at Poisson 5 s unless stated)
+
+Common to all rows: `experiments.mem_admission.scheduler`, trace `agenttrace_full_500_seed2.jsonl` (`--n-tasks 500`) or smoke `agenttrace_50_seed2.jsonl` (`--n-tasks 50`), `--rate 0.2`, `--cap 2048 --reserve cap`, margin 512, ctx 32,768, `-np 32`, seed 2, deadline 21,600 s, timeout 1,800 s. "E11b flags" = `--order online_gbm --slot-reuse --slot-order own_first` (guard order `lru` default).
+
+| experiment | run dir(s) under `results/mem_admission/` | extra flags | script | section |
+|---|---|---|---|---|
+| E8a / E8 starvation threshold | `full500_e8a_cap2048_online_gbm_starve120`, `full500_e8_cap2048_online_gbm_starve{240,600}` | `--order online_gbm --starve-s 120 / 240 / 600` | `run_e8a_full500.sh`, `run_e8_full500.sh` | 28-29 |
+| E10b split pools | `full500_e10b_cap2048_gbm_split_a050_fcfs_mem` | `--order online_gbm --alpha 0.5 --fifo-conc 32` | `run_e10b_full500.sh` | 30 |
+| E10c split + partition breaker | `smoke_e10c_…`, `full500_e10c_cap2048_gbm_split_a050_fcfs_mem_pbreak` | as E10b + `--split-breaker partition` | `run_e10c_smoke.sh`, `run_e10c_full500.sh` | 30 |
+| E7b control (rebuild) | `smoke_e7b_cap2048_gbm_rebuilt` | `--order online_gbm` | `run_e11_smoke.sh` | 31 |
+| E11 slot reuse | `smoke_e11_cap2048_gbm_slotreuse` | `--order online_gbm --slot-reuse` | `run_e11_smoke.sh` | 31 |
+| E11b own-first slots | `smoke_e11b_…`, `full500_e11b_cap2048_gbm_slotreuse_ownfirst{,_r2,_r3}` | E11b flags | `run_e11b_smoke.sh`, `run_e11b_full500.sh`, `run_slo_bench_500.sh` (r2, r3) | 31, 34 |
+| E11c finished-first guard | `smoke_e11c_cap2048_gbm_slotreuse_ownfirst_guardfin` | E11b flags + `--guard-order finished_first` | `run_e11c_smoke.sh` | 31 |
+| E12 / E12b max 4 running | `full500_e12_cap2048_gbm_slotreuse_ownfirst_run4`, (E12b cancelled) | E11b flags + `--max-running 4` (E12b also `--slots 4`) | `run_e12_full500.sh`, `run_e12b_full500.sh` | 32 |
+| E13 beat-FIFO | `smoke_e13_beatfifo_k{0,0.25,0.5}`, `full500_e13_beatfifo_k0` | E11b flags + `--slots 4 --max-running 4 --deadline-k K` | `run_e13.sh` | 33 |
+| FIFO N4 reruns (rebuild) | `full500_fifo_n4_rebuilt_r{1,2,3}` (Poisson 5 s), `full500_fifo_n4_burst_rebuilt` (burst) | `phase1.runner`, concurrency 4, `parallel=4`, `arrival_rate` 0.2 / 0.0 | `run_slo_bench_500.sh`, `run_fifo_n4_burst_rebuilt.sh` | 34, 37.6 |
+| Solo latency (SLO base) | `results/solo_SLO/full500_v1/` | `experiments.solo_SLO.run_solo --name full500_v1 --trace <full> --reps 3 --modes retain` | `run_slo_bench_500.sh` | 34 |
+| E14 FCFS order | `full500_e14_cap2048_fcfs_slotreuse_ownfirst` | `--order fcfs --slot-reuse --slot-order own_first` | `run_e14_full500.sh` | 35 |
+| E15 HRRN | `full500_e15_cap2048_hrrn_slotreuse_ownfirst` | `--order hrrn --slot-reuse --slot-order own_first` (`hrrn_tpot` 0.026 default) | `run_e15_e16_full500.sh` | 36 |
+| E16 swap | `full500_e16_cap2048_gbm_slotreuse_ownfirst_swap2048` | E11b flags + `--swap-min 2048 --swap-budget-gb 5` | `run_e15_e16_full500.sh` | 36 |
+| E11b unfixed, Poisson 10 s | `full500_e11b_poisson10` | E11b flags, `--rate 0.1` | `run_workloads_500.sh` | 37.1 |
+| E11b unfixed, burst | `full500_e11b_burst` (stopped attempt: `full500_e11b_burst_stopped_for_fix`) | E11b flags, `--rate 0`, **module `experiments.mem_admission.scheduler_e11b_unfixed`** | `run_e11b_unfixed_burst_500.sh` | 37.5 |
+| Guard fix v1 | `smoke_guardfix_burst40`, `full500_e11bfix_poisson5` (`…poisson10_aborted`) | E11b flags; code as of 2026-12-01 18:10 UTC (scratchpad backup `scheduler_guardfix_v1.py`) | `run_e11b_fix_workloads_500.sh` | 37.2-37.3 |
+| Guard fix v2 (current `scheduler.py`) | `smoke_guardfix2_burst40`, `full500_e11bfix2_poisson{5,10}` | E11b flags, `--rate 0.2 / 0.1` | `run_e11b_fix2_500.sh` | 37.4 |
+
+Code versions: `scheduler.py` now contains the guard fix v2 (stale cells cleared at the first token via `complete(on_first=…)` in `harness/client.py`). All E11b-family runs before 2026-12-01 18:10 UTC (E11b r1-r3, E12-E16, Poisson 10 s unfixed) used the pre-fix guard, frozen as `scheduler_e11b_unfixed.py`; to reproduce them exactly use that module. Defaults added since E7: `--slots 32`, `--max-running` none, `--guard-order lru`, `--hrrn-tpot 0.026`, `--swap-min` none, `--swap-budget-gb 5`.
+
+### Commands, Exp 8 onward
+
+```bash
+cd /home/ec2-user/rohan/MemAware-Agent-Edge-Serving
+export MODEL=/home/ec2-user/Qwen3-0.6B-Q8_0.gguf LLAMA_SERVER=/home/ec2-user/bin/llama-server-kv
+PY=/opt/pytorch/bin/python3
+FULL="--trace data/traces/agenttrace_full_500_seed2.jsonl --n-tasks 500"
+E11B="--cap 2048 --reserve cap --order online_gbm --slot-reuse --slot-order own_first"
+# Every 500-task run takes ~2-2.5 h: launch detached, e.g.
+#   setsid nohup experiments/mem_admission/<script>.sh > results/mem_admission/<script>.log 2>&1 < /dev/null & disown
+# Only one run at a time (all use port 8090 and the whole GPU). Scripts skip runs whose meta.json exists.
+
+# E8a / E8 (starvation threshold)
+$PY -W ignore -u -m experiments.mem_admission.scheduler --name full500_e8a_cap2048_online_gbm_starve120 $FULL --rate 0.2 \
+  --cap 2048 --reserve cap --order online_gbm --starve-s 120          # E8: --starve-s 240 / 600
+# E10b / E10c (split pools)
+$PY -W ignore -u -m experiments.mem_admission.scheduler --name full500_e10b_cap2048_gbm_split_a050_fcfs_mem $FULL --rate 0.2 \
+  --cap 2048 --reserve cap --order online_gbm --alpha 0.5 --fifo-conc 32   # E10c: + --split-breaker partition
+# E11b, 3 runs at Poisson 5 s (unfixed guard: use scheduler_e11b_unfixed for exact reproduction)
+$PY -W ignore -u -m experiments.mem_admission.scheduler_e11b_unfixed --name full500_e11b_cap2048_gbm_slotreuse_ownfirst $FULL --rate 0.2 $E11B
+# E11c (smoke): $E11B + --guard-order finished_first ; E12: $E11B --max-running 4 ; E12b: + --slots 4
+# E13: experiments/mem_admission/run_e13.sh  (smoke K in {0, 0.25, 0.5}, then 500 tasks with the best K)
+# FIFO N4 reruns + solo base + SLO benchmark (Poisson 5 s, 3 runs each):
+experiments/mem_admission/run_slo_bench_500.sh
+# E14 FCFS, E15 HRRN, E16 swap
+$PY -W ignore -u -m experiments.mem_admission.scheduler_e11b_unfixed --name full500_e14_cap2048_fcfs_slotreuse_ownfirst $FULL --rate 0.2 \
+  --cap 2048 --reserve cap --order fcfs --slot-reuse --slot-order own_first
+experiments/mem_admission/run_e15_e16_full500.sh      # E15: --order hrrn ; E16: $E11B --swap-min 2048 --swap-budget-gb 5
+# E11b on other Phase 1 workloads (unfixed): Poisson 10 s and burst
+$PY -W ignore -u -m experiments.mem_admission.scheduler_e11b_unfixed --name full500_e11b_poisson10 $FULL --rate 0.1 $E11B
+experiments/mem_admission/run_e11b_unfixed_burst_500.sh       # --rate 0, then SLO benchmark vs Phase 1 FIFO N4 burst
+# FIFO N4 burst on the current build + 3-way SLO benchmark
+experiments/mem_admission/run_fifo_n4_burst_rebuilt.sh
+# Guard fix v2 (current scheduler.py): smoke, then Poisson 5 s and 10 s + SLO benchmarks
+$PY -W ignore -u -m experiments.mem_admission.scheduler --name smoke_guardfix2_burst40 $FULL --n-tasks 40 --rate 0 $E11B
+experiments/mem_admission/run_e11b_fix2_500.sh
+
+# SLO benchmark on any set of runs (solo base must exist; comma-separate repeated runs of one system):
+$PY -W ignore -m experiments.mem_admission.slo_benchmark full500_v1 results/mem_admission/<out_dir> \
+  "FIFO N4=<run1>,<run2>,<run3>" "E11b=<run1>,<run2>,<run3>"
+# Headline table across runs:
+$PY -W ignore -m experiments.mem_admission.compare_e13 results/mem_admission/<table>.md "label=<run dir>" ...
+# Slot-reuse / swap analysis of one run vs a control:
+$PY -W ignore -m experiments.mem_admission.analyze_e11 <run> <control run> <out_dir> <label>
+```
+
+Checks after every run: `<run>/meta.json` exists; the summary line in the log (`ok N/500 failed F`); `grep -c "failed to find" <run>/server.log` = 0 (KV-full events); for slot-reuse runs `stale_erases`, `stale_waits`, `leftover_erases` in `meta.json`.
 
 ## Where everything is
 
