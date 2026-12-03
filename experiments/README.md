@@ -33,7 +33,7 @@ one run per configuration, unless stated.
 | Exp 14: predictor ablation | E11b with `--order fcfs` (new steps by ready time, no online model), 500 tasks, 1 run | How much of E11b's SLO win comes from the online length predictor? | [`mem_admission/`](mem_admission/README.md) | Nearly all of it: without the predictor SLO 100× falls to 33.2% (FIFO N4 33.9%, E11b 63.1%), and only 74/500 tasks beat FIFO N4 (E11b 324). Admission alone keeps 500/500 completed and the tightest slowdown tail (p99 817×) (§35) |
 | Exp 15: starvation fix (HRRN) | E11b with `--order hrrn`: highest (wait + p) / p first, p from the online model, 500 tasks, 1 run | Can ageing relative to step size fix E11b's starving long-predicted steps and tail without losing its SLO gain? | [`mem_admission/`](mem_admission/README.md) | Tail fixed, SLO lost: p95 5,252 s vs 5,864 (E11b), max wait 5,429 vs 7,289 s, slowdown p95 531× (best), SLO 200× 78% (best), 3.94 tasks/min; but SLO 100× 48% vs 63%, SLO 20× 8% vs 35%, nl2bash 69 vs 100%; 1-step tasks not helped. Over-ages under overload (§36.5) |
 | Exp 16: stay / swap / discard | E11b with `--swap-min 2048`: the guard saves evicted live histories ≥ 2,048 cells to host RAM and restores them on return, 500 tasks, 1 run | Does swapping instead of erasing recover returning-step cache reuse (12.8% in E11b), and does it pay on llama.cpp? | [`mem_admission/`](mem_admission/README.md) | Reuse recovered, time lost: returning-step reuse 62% vs 12.8%, prompt computed 1.33 M (below FIFO N4); but ~1,085 s of serialized save/restore (120 of 408 saves wasted at the 5 GB budget) > ~690 s of recompute saved: 3.71 tasks/min, SLO 100× 57.4% vs 62–65% (§36.5) |
-| E11b on Poisson 10 s and burst | E11b, `--rate 0.1` and `--rate 0`, 500 tasks, 1 run each; vs Phase 1 FIFO N1 (Poisson 10 s) and FIFO N4 (burst) | Does E11b's advantage hold at lower load and under a burst? | [`mem_admission/`](mem_admission/README.md) | Poisson 10 s done (497/500: 3 lost to a guard race, §37.1); burst stopped for the fix (§37.2) |
+| E11b on Poisson 10 s and burst | E11b, `--rate 0.1` and `--rate 0`, 500 tasks, 1 run each; vs Phase 1 FIFO N1 (Poisson 10 s) and FIFO N4 (burst) | Does E11b's advantage hold at lower load and under a burst? | [`mem_admission/`](mem_admission/README.md) | Poisson 10 s done (497/500: 3 lost to a guard race, §37.1); burst (unfixed, §37.5): 500/500, SLO 100x 42.8% vs FIFO N4 16.6% |
 | E11b guard fix, 3 workloads | stale cells of a reused slot counted until overwritten; E11b at `--rate 0.2`, `0.1`, `0`, 500 tasks, 1 run each | Zero KV failures; does the fix cost anything; E11b vs Phase 1 FIFO per workload | [`mem_admission/`](mem_admission/README.md) | v1: Poisson 5 s 500/500 but 3.70 vs ~3.87 tasks/min; aborted (§37.3). v2: 500/500 at Poisson 5 s (3.71 tasks/min, SLO 100x 61.2%) and 10 s (3.81, SLO 100x 84.6% vs FIFO N1 25.2%) (§37.4) |
 | Exp 11b, 500 tasks | E11b on the full 500-task set | Does slot reuse help at scale? | [`mem_admission/`](mem_admission/README.md) | done: 500/500, p50/p95/p99 1,604/5,958/7,003 s (E7b 1,523/6,136/7,134; FIFO N4 2,874/4,768/5,553), 3.85 tasks/min, prefill −18%; only 18/568 histories survived tool calls |
 | C | Idle-KV microbenchmark | Do idle cells in the unified pool slow other requests' decoding? | [`idle_kv_microbench/`](idle_kv_microbench/README.md) | done: yes, ~0.45 ms per 1K cells of occupied range |
@@ -2445,6 +2445,49 @@ export MODEL=/home/ec2-user/Qwen3-0.6B-Q8_0.gguf LLAMA_SERVER=/home/ec2-user/bin
 setsid nohup experiments/mem_admission/run_e11b_unfixed_burst_500.sh > results/mem_admission/run_e11b_unfixed_burst_500.log 2>&1 < /dev/null & disown
 ```
 
+**Result (run 02:53-05:01 UTC, SLO benchmark done 05:04):** 500/500 ok, no KV-full message in the server log (the guard race did not occur in this run), p50 2,959 s, p95 6,961 s, 3.83 tasks/min, peak 10 running, 329 continuations, 6 deadlock discards, 606 leftover erases. SLO benchmark vs Phase 1 FIFO N4 burst (`slo_bench_500_burst/`, 1 run each):
+
+| burst | FIFO N4 (Phase 1) | E11b unfixed |
+|---|---:|---:|
+| completed | 476 | 500 |
+| tasks/min | 4.3 | 3.8 |
+| latency p50 / p95 / p99 s | 4,241 / 6,050 / 6,470 | 2,959 / 6,961 / 7,574 |
+| slowdown p50 / p90 / p95 / p99 | 245 / 708 / 1,578 / ∞ | 122 / 566 / 913 / 1,601 |
+| SLO 20x / 50x / 100x / 200x / 500x % | 2.4 / 7.2 / 16.6 / 41.0 / 80.4 | 2.0 / 15.2 / 42.8 / 63.0 / 87.6 |
+| tasks faster than FIFO N4 | – | 305 (195 slower) |
+| tasks meeting 100x | 83 | 214 |
+
+SLO 100x by segment (FIFO N4 -> E11b): mbpp 23.4 -> 24.3, nl2bash 0.7 -> 86.0; 1 step 38.2 -> 11.5, 2 steps 5.2 -> 52.6, 3+ steps 7.6 -> 70.5; short 4.8 -> 29.9, medium 16.3 -> 34.9, long 28.7 -> 63.5; first half 26.4 -> 43.2, second half 6.8 -> 42.4.
+
+Reading: same pattern as Poisson 5 s, stretched by the burst. E11b completes everything and 2.6x more tasks meet 100x, with the gain from multi-step and nl2bash tasks and late arrivals; FIFO N4 keeps ~12% more throughput, a better latency tail, and wins 1-step tasks (38% vs 12%). At tight SLOs (<= 20x) nobody meets them under a full burst.
+
+**Source of the FIFO N4 burst numbers (user asked):** the Phase 1 run `results/t4_full500_v1_part_b/t4_full500_v1_c6_n4_burst_ctx32k_seed2/` (2026-11-01, old build `llama-b11780-kv`, 476 ok / 24 failed; its `summary.csv` row matches p50 4,241 s, p95 6,050 s, 4.30 tasks/min). Caveats: different llama.cpp build from E11b, one run each, Phase 1 harness.
+
+### 37.6 FIFO N4 burst on the current build (user, 2026-12-02: "run FIFO burst on this llama build as well and compare with prev one")
+
+- Phase 1 config c6 exactly (`phase1.runner`, arrival_rate 0, concurrency 4, -np 4, unified KV 32k, cache_ram 0, no mmap, seed 2, deadline 21,600 s), with `LLAMA_SERVER=/home/ec2-user/bin/llama-server-kv`. One run -> `full500_fifo_n4_burst_rebuilt`.
+- SLO benchmark of Phase 1 FIFO N4 (old build) vs the rerun vs unfixed E11b burst -> `slo_bench_500_burst_fifo_rebuilt/`; table `burst_fifo_rebuilt_compare.md`.
+- Launched 2026-12-02 08:08 UTC (~2 h).
+
+```
+export MODEL=/home/ec2-user/Qwen3-0.6B-Q8_0.gguf LLAMA_SERVER=/home/ec2-user/bin/llama-server-kv
+setsid nohup experiments/mem_admission/run_fifo_n4_burst_rebuilt.sh > results/mem_admission/run_fifo_n4_burst_rebuilt.log 2>&1 < /dev/null & disown
+```
+
+**Result (done 10:03 UTC):** 476/500 ok on both builds; the **same 24 tasks fail** with "Context size has been exceeded" (FIFO's 4 unreserved slots overflow the 32k pool on long histories). The current build is uniformly ~4% slower: per-task latency ratio new/old median 1.043 (p5 1.042, p95 1.047), so every one of the 476 tasks is slightly slower and nothing else changes.
+
+| burst | FIFO N4 (Phase 1, old build) | FIFO N4 (current build) | E11b unfixed (current build) |
+|---|---:|---:|---:|
+| completed | 476 | 476 | 500 |
+| tasks/min | 4.3 | 4.1 | 3.8 |
+| latency p50 / p95 / p99 s | 4,241 / 6,050 / 6,470 | 4,427 / 6,305 / 6,742 | 2,959 / 6,961 / 7,574 |
+| slowdown p50 / p90 / p95 | 245 / 708 / 1,578 | 256 / 740 / 1,650 | 122 / 566 / 913 |
+| SLO 50x / 100x / 200x / 500x % | 7.2 / 16.6 / 41.0 / 80.4 | 6.8 / 16.2 / 40.2 / 78.2 | 15.2 / 42.8 / 63.0 / 87.6 |
+| tasks meeting 100x | 83 | 81 | 214 |
+| SLO 100x: 1 / 2 / 3+ steps % | 38.2 / 5.2 / 7.6 | 37.6 / 4.8 / 7.6 | 11.5 / 52.6 / 70.5 |
+
+Conclusion: the Phase 1 burst baseline stands; on the same build E11b's lead is slightly larger (SLO 100x 42.8 vs 16.2%; throughput gap 3.8 vs 4.1 instead of 4.3). Same finding as at Poisson 5 s (§34), where the rebuilt FIFO N4 matched Phase 1 within ~1%; here the build costs ~4%. For the paper, use the same-build FIFO runs as the reference.
+
 ## Results at a glance
 
 | | Baseline FIFO N4 | Exp 1 | Exp 2 | Exp 3 MLFQ | Exp 4 fixed cap 1,024 | Exp 4 fixed cap 2,048 | Exp 4 fixed cap 4,096 | Exp 4 fixed cap 8,192 | E5a (cap 2,048, guard 60 s) | E5b (cap 2,048, guard 120 s) | E6 (cap 2,048, lookup order) | Exp 4 oracle* |
@@ -2489,6 +2532,24 @@ FIFO N16 (500 tasks) completed only 177/500. Details in section 27 and `results/
 | Slowdown p50 / p95 | 153× / 1,009× | **56× / 607×** |
 | SLO 20× / 100× / 200× met | 6.5 / 33.9 / 61.4% | **35.3 / 63.1 / 76.9%** |
 | Tasks with lower mean slowdown | 176 | **324** |
+
+### 500-task set, E11b vs FIFO on every Phase 1 workload (sections 34, 37)
+
+Same trace, task order and seed 2; FIFO is N4 except Poisson 10 s, where Phase 1 only ran N1. "Same build" = FIFO rerun on the current llama.cpp build (`/home/ec2-user/bin/llama-server-kv`), which E11b also uses.
+
+| Workload | System | Runs | Completed | Tasks/min | Latency p50 / p95 (s) | Slowdown p50 / p95 | SLO 100× met | Tasks faster than FIFO |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Poisson 5 s | FIFO N4 (same build) | 3 | 477.3 | **4.1** | 2,847 / **4,751** | 153× / 1,009× | 33.9% | – |
+| Poisson 5 s | E11b (unfixed) | 3 | **500** | 3.9 | **1,571** / 5,864 | **56× / 607×** | **63.1%** | **324** / 500 |
+| Poisson 5 s | E11b guard fix v2 | 1 | **500** | 3.71 | 1,622 / 6,174 | 59× / 656× | 61.2% | 316 / 500 (vs Phase 1 FIFO N4) |
+| Poisson 10 s | FIFO N1 (Phase 1, old build) | 1 | 500 | 2.70 | 4,029 / 7,351 | 194× / 798× | 25.2% | – |
+| Poisson 10 s | E11b (unfixed) | 1 | 497 | **3.86** | 209 / 5,027 | **11.4×** / 308× | 83.0% | 441 / 500 |
+| Poisson 10 s | E11b guard fix v2 | 1 | **500** | 3.81 | **186 / 4,997** | 11.6× / **282×** | **84.6%** | **446** / 500 |
+| Burst | FIFO N4 (same build) | 1 | 476 | **4.1** | 4,427 / **6,305** | 256× / 1,650× | 16.2% | – |
+| Burst | FIFO N4 (Phase 1, old build) | 1 | 476 | 4.3 | 4,241 / 6,050 | 245× / 1,578× | 16.6% | – |
+| Burst | E11b (unfixed) | 1 | **500** | 3.8 | **2,959** / 6,961 | **122× / 913×** | **42.8%** | **316** / 500 (305 vs Phase 1 run) |
+
+Pattern on all three workloads: E11b completes every task and roughly doubles to triples SLO 100× attainment and halves (or better) median slowdown; FIFO keeps 5-12% more throughput (N4) and a better latency tail, and wins 1-step tasks. The guard fix (v2) costs ~1-4% throughput but no SLO. The burst FIFO N4 rerun on the current build matched Phase 1 except ~4% slower on every task (same 24 failures).
 
 \* Exp 4 oracle = reservation `history + true remaining output` (cap 8,192 run of section 15); not achievable
 without knowing output lengths, kept as an upper bound. The oracle-below-cap runs (caps 1,024–4,096, section 15)
