@@ -1,0 +1,21 @@
+2026-12-05T18:34:25+00:00
+ip-172-31-46-52.us-west-2.compute.internal
+version: 0.7.0-dev (build 0, commit 1242be6)
+built with GNU 11.5.0 for Linux x86_64
+9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031  /home/ec2-user/Qwen3-0.6B-Q8_0.gguf
+9131e06eb8915b466e91a608d7f135634373d59dd9ccb84578385065ab30573b  data/traces/agenttrace_full_500_seed2.jsonl
+9ff405a6fc770306c73ffcd1c352f33925cf983aef843c31ead5c272130984bd  experiments/mem_admission/scheduler.py
+286ddc0b5becb98eb1cb4503ebeeac78860c1a698dad2bad5ae9d2a2d414db7c  /home/ec2-user/cse291-e11bv2-20261205/runtime/llama-server
+e6eacd737240a7d6504dc1c52e90b4e50841f4f222e2e564d05ea4113c19bfd2  /home/ec2-user/cse291-e11bv2-20261205/runtime/libggml-cuda.so
+host_type=g4dn.xlarge
+2026-12-05T18:34:27+00:00	full500_e11bv2_burst_r1	starting
+2026-12-05T20:47:16+00:00	full500_e11bv2_burst_r1	completed
+2026-12-05T20:47:16+00:00	full500_e11bv2_burst_r2	starting
+2026-12-05T23:00:11+00:00	full500_e11bv2_burst_r2	completed
+2026-12-05T23:00:11+00:00	full500_e11bv2_burst_r3	starting
+2026-12-06T01:11:38+00:00	full500_e11bv2_burst_r3	completed
+2026-12-06T01:11:38+00:00	full500_e11bv2_burst_r4	starting
+2026-12-06T03:24:18+00:00	full500_e11bv2_burst_r4	completed
+2026-12-06T03:24:18+00:00	full500_e11bv2_burst_r5	starting
+2026-12-06T05:37:44+00:00	full500_e11bv2_burst_r5	completed
+2026-12-06T05:37:44+00:00	suite	exit:0
