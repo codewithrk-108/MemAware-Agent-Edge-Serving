@@ -1,16 +1,18 @@
-# Memory-aware scheduling for multi-step agents — Phase 1
+# Memory-aware scheduling for multi-step agents
 
 Agent tasks issue several dependent model requests, wait on tools in between, and keep growing context in a shared KV cache. This project asks whether a scheduler that anticipates memory demand and agents returning from tool calls can beat FIFO on throughput and task latency under a fixed memory budget.
 
-Phase 1 builds the replay workload and harness, measures FIFO with fixed concurrency, and picks the baselines Phase 2 must beat. The writeup is [`report/phase1_writeup.pdf`](report/phase1_writeup.pdf).
+**Phase 1** builds the replay workload and harness, measures fixed-concurrency FIFO, and identifies the baseline configurations. See the [Phase 1 writeup](report/phase1_writeup.pdf).
+
+**Phase 2** implements E11b v2, a scheduler that reserves shared KV capacity before admitting each model step, ranks ready steps by predicted output length, and reuses cached context. A memory guard keeps old KV cells accounted for until the reassigned slot starts generating. The evaluation replays the 500-task workload under Poisson arrivals with mean gaps of 5 s and 10 s, and under burst arrivals.
 
 **What is in this repository**
 
-- **Dataset:** replayable agent tasks built from AgentTrace (MBPP and NL2Bash), with a 50-task sample for smoke and stress tests and a stratified 500-task sample for the full runs. The 50-task sample supports pilot experiments; the 500-task sample establishes the Phase 1 baseline. A separate held-out Phase 2 evaluation is planned. They rebuild byte-for-byte from the committed source ([`data/README.md`](data/README.md)).
+- **Dataset:** replayable agent tasks built from AgentTrace (MBPP and NL2Bash), with a 50-task sample for smoke and stress tests and a stratified 500-task sample for the full runs. The 50-task sample supports pilot experiments; the 500-task sample establishes the Phase 1 baseline. They rebuild byte-for-byte from the committed source ([`data/README.md`](data/README.md)).
 - **Harness:** an open-loop replay client and request-level FIFO scheduler in front of `llama-server`, recording per-request, per-task, queue, admission, GPU-memory and physical-KV-occupancy data.
 - **Runtime instrumentation:** a read-only llama.cpp patch that exports occupied KV cells ([`runtime/`](runtime/README.md)).
 - **Evaluation:** 51 runs on AWS GPUs cited by the writeup (S1–S3 smoke and stress tests, seven 500-task runs), plus a local smoke test, a KV validation run and runtime microbenchmarks ([`results/`](results/README.md)).
-- **Result:** the 32K-cell KV pool, not GPU memory, limits FIFO. N=4 is the tuned FIFO baseline (94–96% completion, 4.2–4.3 tasks/min); N=1 is the zero-failure reference (2.70 tasks/min).
+- **Phase 2 scheduler and analysis:** [`experiments/mem_admission/`](experiments/mem_admission/) contains the scheduler, online estimator, and scripts for comparing runs. The [experiment log](experiments/README.md) documents the runtime build and commands.
 
 ## Quickstart
 
@@ -35,13 +37,21 @@ uv run python -m analysis.reproduce_phase1     # recompute every table, figure a
 | `phase1/` | FIFO runner, experiment grid (`sweep.py`), auto-stopping launchers used on AWS |
 | `runtime/` | llama.cpp b11780 KV-occupancy patch and its validation programs |
 | `analysis/` | Per-run metrics, writeup reproduction, run inventory, microbenchmark plots |
-| `results/` | Every run the writeup uses, plus `run_inventory.csv` |
+| `results/` | Raw Phase 1 and Phase 2 measurements, plus the Phase 1 `run_inventory.csv` |
 | `micro/` | Runtime microbenchmarks M1–M6 (KV cost, prefill, batching, prefix reuse, retention, capacity) |
 | `aws/` | Instance launch, bootstrap and sweep scripts |
 | `docs/` | How the two-instance T4 sweeps and the 500-task runs were launched |
 | `tests/` | Unit tests for scheduler, converters, launchers, samplers, and the writeup reproduction |
 
-## Where each part of the writeup comes from
+## Phase 2 measurements and reproduction
+
+- [Run inventory and provenance](results/e11bv2_repeats_20261205/README.md) identifies the raw `tasks.csv`, `requests.csv`, scheduler events, memory samples, and metadata for the final runs. All three arrival patterns reuse the same trace and seed.
+- [Scheduler experiments](experiments/mem_admission/README.md) describes the policies and analysis. Use [`slo_benchmark.py`](experiments/mem_admission/slo_benchmark.py) for per-task slowdown against solo runs and [`compare_e13.py`](experiments/mem_admission/compare_e13.py) for run comparisons.
+- To rerun E11b v2, use the patched `llama-server`, model, and Python environment documented in the [experiment log](experiments/README.md). The online estimator requires scikit-learn. See the [v2 launch script](experiments/mem_admission/run_e11b_fix2_500.sh) for the scheduler command and [repeat supervisor](results/e11bv2_repeats_20261205/run.sh) for the exact run settings.
+
+Key Phase 2 flags are `--cap 2048` for the output chunk limit, `--reserve cap` to reserve that budget at admission, `--order online_gbm` for length-based ordering, and `--slot-reuse --slot-order own_first` to prefer a task’s retained slot.
+
+## Where each part of the Phase 1 writeup comes from
 
 | Writeup | Data | Computed in |
 |---|---|---|
@@ -54,7 +64,7 @@ uv run python -m analysis.reproduce_phase1     # recompute every table, figure a
 
 All functions are in `analysis/reproduce_phase1.py`; folder lists live in `analysis/metrics.py`.
 
-## How a run works
+## How a Phase 1 run works
 
 - Tasks arrive open-loop (Poisson with a fixed seed, or all at once for burst). Each ready model request enters one FIFO queue.
 - With concurrency N, whenever fewer than N requests are running the queue head is dispatched. A task releases its slot during a tool wait (its KV cache may stay resident); when the scripted tool result arrives, its next request joins the tail.
@@ -64,7 +74,7 @@ All functions are in `analysis/reproduce_phase1.py`; folder lists live in `analy
 
 Key parameters: `-np N` sets the maximum concurrent model requests, `-kvu` enables a shared KV pool, and `-c` sets its capacity in cells. Arrival rate controls when new tasks enter the queue.
 
-## Rerunning the experiments
+## Rerunning the Phase 1 experiments
 
 1. Build llama.cpp b11780 with the KV-occupancy patch (CUDA for the T4: `-DCMAKE_CUDA_ARCHITECTURES=75`); see [`runtime/README.md`](runtime/README.md).
 2. Download the model: `uvx --from huggingface_hub hf download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --local-dir ../models`.
@@ -91,5 +101,5 @@ On macOS the harness refuses to benchmark on battery power (`--allow-battery` ov
 
 - Aniket Singh
 - Garvit Gopalani
-- Parth Gujarathi 
+- Parth Gujarathi
 - Rohan Kumar
