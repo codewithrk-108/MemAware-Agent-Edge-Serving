@@ -1,0 +1,44 @@
+2026-11-15T03:18:26Z start t4_full500_repeats_v1/rep02_part_a/t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2
+[t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2] ok 500/500 failed 0 timeouts 0+0 | completion p50 4124.4s p95 7399.0s | queue p95 3383.2s | 2.7 tasks/min | hit 0.38 | peak 705 MiB
+2026-11-15T06:24:18Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T06:24:19Z start t4_full500_repeats_v1/rep02_part_a/t4_full500_v1_c2_n4_poisson5s_ctx32k_seed2
+[t4_full500_v1_c2_n4_poisson5s_ctx32k_seed2] ok 476/500 failed 24 timeouts 0+0 | completion p50 2690.9s p95 4684.1s | queue p95 2272.0s | 4.2 tasks/min | hit 0.42 | peak 722 MiB
+2026-11-15T08:17:46Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T08:17:47Z start t4_full500_repeats_v1/rep02_part_a/t4_full500_v1_c3_n16_poisson5s_ctx32k_seed2
+[t4_full500_v1_c3_n16_poisson5s_ctx32k_seed2] ok 178/500 failed 322 timeouts 0+0 | completion p50 23.8s p95 57.1s | queue p95 0.0s | 4.4 tasks/min | hit 0.61 | peak 759 MiB
+2026-11-15T08:58:26Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T08:58:27Z start t4_full500_repeats_v1/rep03_part_b/t4_full500_v1_c4_n4_poisson2s_ctx32k_seed2
+[t4_full500_v1_c4_n4_poisson2s_ctx32k_seed2] ok 484/500 failed 16 timeouts 0+0 | completion p50 4085.2s p95 5909.9s | queue p95 2990.8s | 4.2 tasks/min | hit 0.44 | peak 723 MiB
+2026-11-15T10:54:54Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T10:54:55Z start t4_full500_repeats_v1/rep03_part_b/t4_full500_v1_c6_n4_burst_ctx32k_seed2
+[t4_full500_v1_c6_n4_burst_ctx32k_seed2] ok 476/500 failed 24 timeouts 0+0 | completion p50 4277.1s p95 6097.1s | queue p95 3435.2s | 4.3 tasks/min | hit 0.43 | peak 722 MiB
+2026-11-15T12:46:31Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T12:46:32Z start t4_full500_repeats_v1/rep03_part_b/t4_full500_v1_c7_n16_poisson2s_ctx64k_seed2
+[t4_full500_v1_c7_n16_poisson2s_ctx64k_seed2] ok 340/500 failed 160 timeouts 0+0 | completion p50 1959.4s p95 3631.1s | queue p95 2064.8s | 4.5 tasks/min | hit 0.55 | peak 806 MiB
+2026-11-15T14:02:31Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T14:02:32Z start t4_full500_repeats_v1/rep03_part_b/t4_full500_v1_c5_n16_poisson2s_ctx32k_seed2
+[t4_full500_v1_c5_n16_poisson2s_ctx32k_seed2] ok 100/500 failed 400 timeouts 0+0 | completion p50 123.9s p95 277.0s | queue p95 116.9s | 5.5 tasks/min | hit 0.17 | peak 743 MiB
+2026-11-15T14:20:54Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T14:20:55Z start t4_full500_repeats_v1/rep04_part_a/t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2
+[t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2] ok 500/500 failed 0 timeouts 0+0 | completion p50 4112.2s p95 7394.9s | queue p95 3380.3s | 2.7 tasks/min | hit 0.38 | peak 705 MiB
+2026-11-15T17:26:42Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T17:26:43Z start t4_full500_repeats_v1/rep04_part_a/t4_full500_v1_c2_n4_poisson5s_ctx32k_seed2
+[t4_full500_v1_c2_n4_poisson5s_ctx32k_seed2] ok 468/500 failed 32 timeouts 0+0 | completion p50 2641.7s p95 4555.7s | queue p95 2220.1s | 4.2 tasks/min | hit 0.45 | peak 722 MiB
+2026-11-15T19:18:48Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T19:18:50Z start t4_full500_repeats_v1/rep04_part_a/t4_full500_v1_c3_n16_poisson5s_ctx32k_seed2
+[t4_full500_v1_c3_n16_poisson5s_ctx32k_seed2] ok 177/500 failed 323 timeouts 0+0 | completion p50 23.5s p95 57.2s | queue p95 0.0s | 4.4 tasks/min | hit 0.60 | peak 758 MiB
+2026-11-15T19:59:30Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T19:59:31Z start t4_full500_repeats_v1/rep05_part_b/t4_full500_v1_c4_n4_poisson2s_ctx32k_seed2
+[t4_full500_v1_c4_n4_poisson2s_ctx32k_seed2] ok 476/500 failed 24 timeouts 0+0 | completion p50 4070.3s p95 5593.5s | queue p95 2987.3s | 4.2 tasks/min | hit 0.43 | peak 723 MiB
+2026-11-15T21:53:36Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T21:53:37Z start t4_full500_repeats_v1/rep05_part_b/t4_full500_v1_c6_n4_burst_ctx32k_seed2
+[t4_full500_v1_c6_n4_burst_ctx32k_seed2] ok 476/500 failed 24 timeouts 0+0 | completion p50 4292.3s p95 6121.7s | queue p95 3447.7s | 4.3 tasks/min | hit 0.43 | peak 722 MiB
+2026-11-15T23:45:38Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-15T23:45:39Z start t4_full500_repeats_v1/rep05_part_b/t4_full500_v1_c7_n16_poisson2s_ctx64k_seed2
+[t4_full500_v1_c7_n16_poisson2s_ctx64k_seed2] ok 324/500 failed 176 timeouts 0+0 | completion p50 1906.8s p95 3475.3s | queue p95 2077.9s | 4.5 tasks/min | hit 0.53 | peak 801 MiB
+2026-11-16T00:57:28Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-16T00:57:29Z start t4_full500_repeats_v1/rep05_part_b/t4_full500_v1_c5_n16_poisson2s_ctx32k_seed2
+[t4_full500_v1_c5_n16_poisson2s_ctx32k_seed2] ok 100/500 failed 400 timeouts 0+0 | completion p50 137.1s p95 303.6s | queue p95 120.0s | 4.9 tasks/min | hit 0.26 | peak 750 MiB
+2026-11-16T01:17:54Z pushed results/t4-full500-repeats-v1-host-a
+2026-11-16T01:17:56Z start t4_full500_repeats_v1/rep06_part_a/t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2
+[t4_full500_v1_c1_n1_poisson10s_ctx32k_seed2] ok 500/500 failed 0 timeouts 0+0 | completion p50 4106.8s p95 7390.5s | queue p95 3377.7s | 2.7 tasks/min | hit 0.38 | peak 705 MiB
